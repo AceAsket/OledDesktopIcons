@@ -1,4 +1,5 @@
 using System;
+using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Globalization;
@@ -14,8 +15,8 @@ using Microsoft.Win32;
 [assembly: AssemblyDescription("OLED-friendly auto-hiding desktop icons for Windows 10/11 (Per-Monitor-V2 DPI & 24H2/26H2/frame-rust ready)")]
 [assembly: AssemblyProduct("OledDesktopIcons")]
 [assembly: AssemblyCopyright("Copyright (c) 2026 AceAsket")]
-[assembly: AssemblyVersion("1.0.0.0")]
-[assembly: AssemblyFileVersion("1.0.0.0")]
+[assembly: AssemblyVersion("1.1.0.0")]
+[assembly: AssemblyFileVersion("1.1.0.0")]
 
 namespace OledDesktopIcons
 {
@@ -29,19 +30,28 @@ namespace OledDesktopIcons
         [DllImport("user32.dll")] static extern bool GetCursorPos(out POINT pt);
         [DllImport("user32.dll")] static extern IntPtr WindowFromPoint(POINT pt);
         [DllImport("user32.dll")] static extern IntPtr GetParent(IntPtr hwnd);
+        [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+        [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
         [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr hwnd, StringBuilder sb, int max);
         [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr FindWindow(string cls, string title);
+        [DllImport("user32.dll")] static extern bool GetLastInputInfo(ref LASTINPUTINFO plii);
         [DllImport("user32.dll")] static extern bool DestroyIcon(IntPtr hIcon);
 
         [StructLayout(LayoutKind.Sequential)]
         struct POINT { public int X; public int Y; }
+
+        [StructLayout(LayoutKind.Sequential)]
+        struct LASTINPUTINFO { public uint cbSize; public uint dwTime; }
 
         const int SW_HIDE = 0;
         const int SW_SHOW = 5;
         const int VK_LBUTTON = 0x01;
         const int VK_RBUTTON = 0x02;
         const string RunKeyPath = @"Software\Microsoft\Windows\CurrentVersion\Run";
+        const string ExplorerAdvPath = @"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced";
         const string AppName = "OledDesktopIcons";
+
+        static readonly uint SelfPid = (uint)Process.GetCurrentProcess().Id;
 
         static IntPtr FindIconListView()
         {
@@ -76,6 +86,14 @@ namespace OledDesktopIcons
             return sb.ToString();
         }
 
+        static bool IsOwnProcessWindow(IntPtr hwnd)
+        {
+            if (hwnd == IntPtr.Zero) return false;
+            uint pid;
+            GetWindowThreadProcessId(hwnd, out pid);
+            return pid == SelfPid;
+        }
+
         static bool IsDesktopWindow(IntPtr hwnd)
         {
             if (hwnd == IntPtr.Zero) return false;
@@ -103,6 +121,33 @@ namespace OledDesktopIcons
         {
             IntPtr menu = FindWindow("#32768", null);
             return menu != IntPtr.Zero && IsWindowVisible(menu);
+        }
+
+        static bool IsRenamingDesktopIcon(IntPtr lv)
+        {
+            if (lv == IntPtr.Zero) return false;
+            IntPtr edit = FindWindowEx(lv, IntPtr.Zero, "Edit", null);
+            return edit != IntPtr.Zero && IsWindowVisible(edit);
+        }
+
+        static uint GetLastInputTick()
+        {
+            var info = new LASTINPUTINFO { cbSize = (uint)Marshal.SizeOf(typeof(LASTINPUTINFO)) };
+            return GetLastInputInfo(ref info) ? info.dwTime : 0;
+        }
+
+        static bool AreIconsDisabledByWindows()
+        {
+            try
+            {
+                using (var key = Registry.CurrentUser.OpenSubKey(ExplorerAdvPath, false))
+                {
+                    if (key == null) return false;
+                    object val = key.GetValue("HideIcons");
+                    return val is int && (int)val != 0;
+                }
+            }
+            catch { return false; }
         }
 
         static GraphicsPath RoundedRect(RectangleF r, float radius)
@@ -156,7 +201,6 @@ namespace OledDesktopIcons
                 }
                 else
                 {
-                    // Dimmed outline + crisp white dot/cursor cue when icons are hidden (OLED protected)
                     using (var dimPen = new Pen(Color.FromArgb(165, 110, 160, 255), 1.6f))
                     using (var p1 = RoundedRect(new RectangleF(6.5f, 6.5f, 8f, 8f), 2f))
                     using (var p2 = RoundedRect(new RectangleF(17.5f, 6.5f, 8f, 8f), 2f))
@@ -175,43 +219,64 @@ namespace OledDesktopIcons
             }
         }
 
-        static string SettingsPath()
+        class UserSettings
         {
-            string dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), AppName);
-            return Path.Combine(dir, "settings.ini");
-        }
+            public int HideSeconds = 5;
+            public bool HideOnAppClick = true;
+            public bool ShowOnWinD = false;
 
-        static int LoadHideSeconds()
-        {
-            try
+            static string SettingsPath()
             {
-                string path = SettingsPath();
-                if (File.Exists(path))
+                string dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), AppName);
+                return Path.Combine(dir, "settings.ini");
+            }
+
+            public static UserSettings Load()
+            {
+                var s = new UserSettings();
+                try
                 {
-                    foreach (string line in File.ReadAllLines(path))
+                    string path = SettingsPath();
+                    if (!File.Exists(path)) return s;
+                    foreach (string raw in File.ReadAllLines(path))
                     {
-                        if (line.StartsWith("hide_seconds=", StringComparison.OrdinalIgnoreCase))
-                        {
-                            int val;
-                            if (int.TryParse(line.Substring("hide_seconds=".Length).Trim(), out val) && val >= 2 && val <= 300)
-                                return val;
-                        }
+                        string line = raw.Trim();
+                        int eq = line.IndexOf('=');
+                        if (eq <= 0) continue;
+                        string k = line.Substring(0, eq).Trim().ToLowerInvariant();
+                        string v = line.Substring(eq + 1).Trim();
+                        int iv;
+                        if (k == "hide_seconds" && int.TryParse(v, out iv) && iv >= 2 && iv <= 300)
+                            s.HideSeconds = iv;
+                        else if (k == "hide_on_app_click")
+                            s.HideOnAppClick = (v == "1" || v.Equals("true", StringComparison.OrdinalIgnoreCase));
+                        else if (k == "show_on_win_d")
+                            s.ShowOnWinD = (v == "1" || v.Equals("true", StringComparison.OrdinalIgnoreCase));
                     }
                 }
+                catch { }
+                return s;
             }
-            catch { }
-            return 5;
+
+            public void Save()
+            {
+                try
+                {
+                    string path = SettingsPath();
+                    Directory.CreateDirectory(Path.GetDirectoryName(path));
+                    var sb = new StringBuilder();
+                    sb.AppendLine("hide_seconds=" + HideSeconds);
+                    sb.AppendLine("hide_on_app_click=" + (HideOnAppClick ? "1" : "0"));
+                    sb.AppendLine("show_on_win_d=" + (ShowOnWinD ? "1" : "0"));
+                    File.WriteAllText(path, sb.ToString(), new UTF8Encoding(false));
+                }
+                catch { }
+            }
         }
 
-        static void SaveHideSeconds(int sec)
+        static string ExpectedAutostartCmd()
         {
-            try
-            {
-                string path = SettingsPath();
-                Directory.CreateDirectory(Path.GetDirectoryName(path));
-                File.WriteAllText(path, "hide_seconds=" + sec + Environment.NewLine, new UTF8Encoding(false));
-            }
-            catch { }
+            return "\"" + Application.ExecutablePath + "\"";
         }
 
         static bool IsAutostartEnabled()
@@ -228,6 +293,24 @@ namespace OledDesktopIcons
             catch { return false; }
         }
 
+        static void ReconcileAutostartPath()
+        {
+            try
+            {
+                using (var key = Registry.CurrentUser.OpenSubKey(RunKeyPath, true))
+                {
+                    if (key == null) return;
+                    object val = key.GetValue(AppName);
+                    if (val == null) return;
+                    string cur = val.ToString();
+                    string expected = ExpectedAutostartCmd();
+                    if (!string.IsNullOrEmpty(cur) && !cur.Equals(expected, StringComparison.OrdinalIgnoreCase))
+                        key.SetValue(AppName, expected, RegistryValueKind.String);
+                }
+            }
+            catch { }
+        }
+
         static void SetAutostartEnabled(bool enable)
         {
             try
@@ -236,7 +319,7 @@ namespace OledDesktopIcons
                 {
                     if (key == null) return;
                     if (enable)
-                        key.SetValue(AppName, "\"" + Application.ExecutablePath + "\"", RegistryValueKind.String);
+                        key.SetValue(AppName, ExpectedAutostartCmd(), RegistryValueKind.String);
                     else
                         key.DeleteValue(AppName, false);
                 }
@@ -277,17 +360,21 @@ namespace OledDesktopIcons
             readonly Icon iconHidden;
             readonly IntPtr hIconShown;
             readonly IntPtr hIconHidden;
-            int hideSeconds;
+            readonly UserSettings settings;
             bool paused = false;
             bool iconsShown = false;
             bool prevDown = false;
+            bool prevDesktopFg = false;
+            uint prevInputTick = 0;
             DateTime lastDesktopActivity = DateTime.MinValue;
             POINT lastPt;
 
             public TrayApp()
             {
                 bool ru = CultureInfo.CurrentUICulture.TwoLetterISOLanguageName.Equals("ru", StringComparison.OrdinalIgnoreCase);
-                hideSeconds = LoadHideSeconds();
+                settings = UserSettings.Load();
+                ReconcileAutostartPath();
+
                 iconShown = BuildTrayIcon(true, out hIconShown);
                 iconHidden = BuildTrayIcon(false, out hIconHidden);
 
@@ -300,16 +387,34 @@ namespace OledDesktopIcons
                 {
                     int sVal = sec;
                     var it = new ToolStripMenuItem(ru ? (sec + " сек") : (sec + " sec"));
-                    it.Checked = (sec == hideSeconds);
+                    it.Checked = (sec == settings.HideSeconds);
                     it.Click += (s, e) =>
                     {
-                        hideSeconds = sVal;
-                        SaveHideSeconds(sVal);
+                        settings.HideSeconds = sVal;
+                        settings.Save();
                         foreach (ToolStripMenuItem sub in delayMenu.DropDownItems)
                             sub.Checked = (sub == it);
                     };
                     delayMenu.DropDownItems.Add(it);
                 }
+
+                var hideOnAppItem = new ToolStripMenuItem(ru ? "Скрывать при клике в окно" : "Hide when clicking another app");
+                hideOnAppItem.CheckOnClick = true;
+                hideOnAppItem.Checked = settings.HideOnAppClick;
+                hideOnAppItem.CheckedChanged += (s, e) =>
+                {
+                    settings.HideOnAppClick = hideOnAppItem.Checked;
+                    settings.Save();
+                };
+
+                var winDItem = new ToolStripMenuItem(ru ? "Показывать по Win + D" : "Show on Win + D");
+                winDItem.CheckOnClick = true;
+                winDItem.Checked = settings.ShowOnWinD;
+                winDItem.CheckedChanged += (s, e) =>
+                {
+                    settings.ShowOnWinD = winDItem.Checked;
+                    settings.Save();
+                };
 
                 var pauseItem = new ToolStripMenuItem(ru ? "Пауза (всегда показывать)" : "Pause (keep visible)");
                 pauseItem.CheckOnClick = true;
@@ -330,6 +435,8 @@ namespace OledDesktopIcons
 
                 menu.Items.Add(toggleItem);
                 menu.Items.Add(delayMenu);
+                menu.Items.Add(hideOnAppItem);
+                menu.Items.Add(winDItem);
                 menu.Items.Add(pauseItem);
                 menu.Items.Add(autostartItem);
                 menu.Items.Add(new ToolStripSeparator());
@@ -349,10 +456,17 @@ namespace OledDesktopIcons
 
                 SystemEvents.SessionEnding += OnSessionEnding;
 
+                // Drain any pre-existing key-press bits before starting poll loop
+                GetAsyncKeyState(VK_LBUTTON);
+                GetAsyncKeyState(VK_RBUTTON);
+                prevDesktopFg = IsDesktopWindow(GetForegroundWindow());
+                prevInputTick = GetLastInputTick();
+                GetCursorPos(out lastPt);
+
                 // Hide by default on startup
                 SetIcons(false);
 
-                pollTimer = new System.Windows.Forms.Timer { Interval = 35 };
+                pollTimer = new System.Windows.Forms.Timer { Interval = 20 };
                 pollTimer.Tick += OnPoll;
                 pollTimer.Start();
             }
@@ -364,6 +478,7 @@ namespace OledDesktopIcons
 
             void SetIcons(bool visible)
             {
+                if (visible && AreIconsDisabledByWindows()) return;
                 IntPtr lv = FindIconListView();
                 if (lv != IntPtr.Zero)
                 {
@@ -391,12 +506,19 @@ namespace OledDesktopIcons
             {
                 if (paused) return;
 
-                bool down = ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0) ||
-                            ((GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0);
+                short lState = GetAsyncKeyState(VK_LBUTTON);
+                short rState = GetAsyncKeyState(VK_RBUTTON);
+                bool down = ((lState & 0x8000) != 0) || ((rState & 0x8000) != 0);
+                bool tapped = ((lState & 0x0001) != 0) || ((rState & 0x0001) != 0);
+                bool freshClick = (down && !prevDown) || (!prevDown && tapped);
+
                 POINT pt;
                 GetCursorPos(out pt);
+                IntPtr fg = GetForegroundWindow();
+                bool curDesktopFg = IsDesktopWindow(fg);
+                uint inputTick = GetLastInputTick();
 
-                if (down && !prevDown)
+                if (freshClick)
                 {
                     IntPtr hit = WindowFromPoint(pt);
                     if (IsDesktopWindow(hit))
@@ -404,31 +526,62 @@ namespace OledDesktopIcons
                         SetIcons(true);
                         lastDesktopActivity = DateTime.UtcNow;
                     }
+                    else if (iconsShown && settings.HideOnAppClick && !IsContextMenuOpen() && !IsOwnProcessWindow(hit))
+                    {
+                        IntPtr lv = FindIconListView();
+                        if (!IsRenamingDesktopIcon(lv))
+                            SetIcons(false);
+                    }
                 }
+                else if (settings.ShowOnWinD && !prevDesktopFg && curDesktopFg && !iconsShown)
+                {
+                    // Desktop just became foreground via Win+D or Show Desktop button
+                    SetIcons(true);
+                    lastDesktopActivity = DateTime.UtcNow;
+                }
+
                 prevDown = down;
+                prevDesktopFg = curDesktopFg;
 
                 if (iconsShown)
                 {
-                    if (IsContextMenuOpen())
+                    IntPtr lv = FindIconListView();
+                    bool keepAlive = false;
+
+                    if (IsContextMenuOpen() || IsRenamingDesktopIcon(lv))
                     {
-                        lastDesktopActivity = DateTime.UtcNow;
+                        keepAlive = true;
+                    }
+                    else if (down && IsDesktopWindow(WindowFromPoint(pt)))
+                    {
+                        // Holding mouse button on desktop (drag-and-drop or marquee selection)
+                        keepAlive = true;
+                    }
+                    else if (curDesktopFg && inputTick != prevInputTick)
+                    {
+                        // Keyboard or mouse activity while desktop is focused
+                        keepAlive = true;
                     }
                     else if (pt.X != lastPt.X || pt.Y != lastPt.Y)
                     {
-                        IntPtr hit = WindowFromPoint(pt);
-                        if (IsDesktopWindow(hit))
-                            lastDesktopActivity = DateTime.UtcNow;
+                        if (IsDesktopWindow(WindowFromPoint(pt)))
+                            keepAlive = true;
                     }
 
-                    if ((DateTime.UtcNow - lastDesktopActivity).TotalSeconds >= hideSeconds)
+                    if (keepAlive)
+                        lastDesktopActivity = DateTime.UtcNow;
+                    else if ((DateTime.UtcNow - lastDesktopActivity).TotalSeconds >= settings.HideSeconds)
                         SetIcons(false);
                 }
                 else
                 {
+                    // Re-hide if Explorer restarted and brought icons back
                     IntPtr lv = FindIconListView();
                     if (lv != IntPtr.Zero && IsWindowVisible(lv))
                         ShowWindow(lv, SW_HIDE);
                 }
+
+                prevInputTick = inputTick;
                 lastPt = pt;
             }
 
